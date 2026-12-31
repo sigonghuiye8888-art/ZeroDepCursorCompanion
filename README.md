@@ -6,7 +6,7 @@
 
 ## 核心亮点
 - 零环境编译：系统自带 csc.exe，纯 C# 5.0 无 XAML，无 dotnet/MSBuild/VS 依赖
-- 单 exe 2.26 MB（2,378,752 字节），zip 发布包 2.34 MB：18 帧素材 + 光标 + 图标全部内嵌资源
+- 本模板极简几何素材 Release 包仅约 130 KB；高清 18 帧复杂角色基准案例实测单 exe 2.26 MB / zip 2.34 MB（素材全部内嵌）
 - 60–144Hz GPU 渲染与 8–12fps 帧动画解耦
 - Win32 穿透/DPI/光标托管/单实例全套底层处理
 - 试错沉淀为 Agent Skill，新角色照 SOP 复用
@@ -16,9 +16,9 @@
 [素材流水线] 绿/洋红幕出图 -> AI前景抠图+空洞填充 -> Despill去边 -> 双底验收
       |
 [编译打包]   build.bat(纯ASCII) -> csc.exe @build.rsp -> /resource内嵌 -> 单exe
-             package.bat -> Compress-Archive -> 分享zip 2.34MB（exe 2.26MB）
+             package.bat -> Compress-Archive -> 分享zip（模板约130KB，基准案例2.34MB）
       |
-[运行时]     CompositionTarget.Rendering(60-144Hz)
+[运行时]     CompositionTarget.Rendering(60-144Hz) + RenderingTime 去重
              GetCursorPos -> DIP换算 -> 弹簧阻尼积分 -> 帧动画(8-12fps)
              状态机 Follow/Click/Idle/Autonomous + 托盘菜单
 ```
@@ -26,9 +26,9 @@
 ## 技术栈选型对比
 | 方案 | 体积/依赖 | 问题 | 结论 |
 |---|---|---|---|
-| Python+PySide6/PyInstaller | 大、需装依赖 | 镜像 SSL 失败、易误杀 | 放弃 |
+| Python+PySide6/PyInstaller | 大、需装依赖 | 打包运行库冗余、冷启动慢、易触发杀软误报 | 放弃 |
 | Electron | 运行时上百 MB | 与轻量伴侣定位冲突 | 放弃 |
-| 纯 C# 5.0 WPF + 系统 csc | 单 exe 2.26 MB（2,378,752 字节），zip 发布包 2.34 MB、零安装 | 语法锁 C# 5.0 | 采用 |
+| 纯 C# 5.0 WPF + 系统 csc | 模板包约 130 KB（基准案例 exe 2.26 MB / zip 2.34 MB）、零安装 | 语法锁 C# 5.0 | 采用 |
 
 ## 工程难点速览
 - 抠图穿衣：防撞色幕布 + AI 前景 + 空洞填充，禁阈值魔棒
@@ -42,3 +42,6 @@
 
 ## 本机实测（Win11 / 1080p / 125% DPI / 144Hz）
 exe 2.26 MB，zip 2.34 MB，冷启动 <1 秒；渲染约 143–144 FPS；待机 CPU 0.4% / 内存 74.9 MB，峰值 CPU 1.8% / 内存 75.6 MB；独立目录单 exe 正常运行。
+
+## 本地实测闭环
+build.bat 零错误零警告编译；RenderingTime 去重生效，144Hz 托盘 FPS 稳定贴合刷新率，消除 760 回调虚高。
