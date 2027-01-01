@@ -32,8 +32,7 @@ for %%A in (idle run wave scratch click) do (
 >>"build.rsp" echo /win32icon:"assets\app.ico"
 >>"build.rsp" echo /resource:"assets\app.ico","app.ico"
 >>"build.rsp" echo /resource:"assets\arrow.cur","arrow.cur"
->>"build.rsp" echo "src\Program.cs"
->>"build.rsp" echo "src\AssemblyInfo.cs"
+for %%F in ("src\*.cs") do >>"build.rsp" echo "%%~F"
 "%CSC%" @"build.rsp" > "build.log" 2>&1
 set "ERR=%ERRORLEVEL%"
 type "build.log"

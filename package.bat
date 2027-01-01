@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 set "OUTDIR=dist"
-set "ZIP=%OUTDIR%\ZeroDepCursorCompanion-v1.0.zip"
+set "ZIP=%OUTDIR%\ZeroDepCursorCompanion-v2.0.zip"
 call "%~dp0build.bat" nopause
 if not "%ERRORLEVEL%"=="0" ( echo [ERROR] Build failed & pause & exit /b 1 )
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"

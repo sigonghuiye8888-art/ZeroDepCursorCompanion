@@ -1,12 +1,11 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
-using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -16,44 +15,43 @@ using Drawing = System.Drawing;
 
 namespace ZeroDepCursorCompanion
 {
-    internal static class Native
-    {
-        [StructLayout(LayoutKind.Sequential)]
-        public struct POINT { public int X; public int Y; }
-
-        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
-        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
-        [DllImport("user32.dll", SetLastError = true)] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-        [DllImport("user32.dll", SetLastError = true)] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        public static extern IntPtr LoadCursorFromFile(string lpFileName);
-        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr CopyCursor(IntPtr hCursor);
-        [DllImport("user32.dll", SetLastError = true)] public static extern bool SetSystemCursor(IntPtr hCursor, uint id);
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
-        [DllImport("user32.dll")] public static extern bool DestroyCursor(IntPtr hCursor);
-    }
-
-    internal sealed class Heart
-    {
-        public double X, Y, Vx, Vy, Life, MaxLife, Size, Rot, RotV;
-    }
-
-    // Custom-drawn surface: shadow, optional 1px outline, sprite, hearts, fps.
+    // Custom-drawn surface inside the fixed 260x260 DIP window:
+    // shadow, optional 1px outline, sprite, vector particles, bubble, fps.
     internal sealed class Stage : FrameworkElement
     {
+        public const double WindowSize = 260;
         public BitmapSource Frame;
         public BitmapSource Outline;
         public bool ShowOutline;
-        public bool Mirror;          // run art faces left; mirror to face right
-        public double CharSize = 110; // display height in DIP
+        public bool Mirror;
+        public double CharSize = 110;
         public double TiltDeg;
         public double ScaleX = 1, ScaleY = 1;
-        public double JumpPx;         // current height above ground
+        public double JumpPx;
         public string FpsText;
-        public double PixelsPerDip = 1.0;        // null = hidden
-        public readonly List<Heart> Hearts = new List<Heart>();
+        public string Bubble;
+        public bool ShowDragHint;
+        public double PixelsPerDip = 1.0;
+        public List<Particle> Particles = new List<Particle>();
+
         private static readonly Geometry HeartGeo = BuildHeart();
+        private static readonly Geometry BoltGeo = BuildBolt();
+        private static readonly Typeface UiTypeface = new Typeface("Segoe UI");
+        private static readonly Brush FpsBg = Frozen(new SolidColorBrush(Color.FromArgb(140, 0, 0, 0)));
+        private static readonly Brush FpsFg = Frozen(new SolidColorBrush(Color.FromArgb(230, 255, 255, 255)));
+        private static readonly Brush BubbleBg = Frozen(new SolidColorBrush(Color.FromArgb(235, 255, 255, 255)));
+        private static readonly Brush BubbleFg = Frozen(new SolidColorBrush(Color.FromArgb(255, 40, 40, 48)));
+        private static readonly Pen DragPen = BuildDragPen();
+
+        private static Brush Frozen(SolidColorBrush b) { b.Freeze(); return b; }
+
+        private static Pen BuildDragPen()
+        {
+            Pen p = new Pen(new SolidColorBrush(Color.FromArgb(170, 120, 170, 255)), 1.5);
+            p.DashStyle = new DashStyle(new double[] { 4, 3 }, 0);
+            p.Freeze();
+            return p;
+        }
 
         private static Geometry BuildHeart()
         {
@@ -63,6 +61,22 @@ namespace ZeroDepCursorCompanion
                 c.BeginFigure(new Point(0, 3), true, true);
                 c.BezierTo(new Point(-6, -3), new Point(-3, -8), new Point(0, -4), true, false);
                 c.BezierTo(new Point(3, -8), new Point(6, -3), new Point(0, 3), true, false);
+            }
+            g.Freeze();
+            return g;
+        }
+
+        private static Geometry BuildBolt()
+        {
+            StreamGeometry g = new StreamGeometry();
+            using (StreamGeometryContext c = g.Open())
+            {
+                c.BeginFigure(new Point(2, -11), true, true);
+                c.LineTo(new Point(-5, 1), true, false);
+                c.LineTo(new Point(-1, 1), true, false);
+                c.LineTo(new Point(-2, 11), true, false);
+                c.LineTo(new Point(5, -1), true, false);
+                c.LineTo(new Point(1, -1), true, false);
             }
             g.Freeze();
             return g;
@@ -83,15 +97,14 @@ namespace ZeroDepCursorCompanion
             RadialGradientBrush shadow = new RadialGradientBrush(
                 Color.FromArgb((byte)(95 * (1.0 - 0.65 * jumpRatio)), 20, 16, 24),
                 Color.FromArgb(0, 20, 16, 24));
+            shadow.Freeze();
             dc.DrawEllipse(shadow, null, new Point(cx, feetY + 2), shW / 2, shH / 2);
 
             Rect dst = new Rect(cx - s / 2, feetY - s - JumpPx, s, s);
             dc.PushTransform(new RotateTransform(TiltDeg, cx, feetY - JumpPx));
             dc.PushTransform(new ScaleTransform((Mirror ? -1 : 1) * ScaleX, ScaleY, cx, feetY - JumpPx));
-
             if (ShowOutline && Outline != null)
             {
-                // 1px soft light outline: silhouette stamped in 8 directions.
                 for (int dx = -1; dx <= 1; dx++)
                     for (int dy = -1; dy <= 1; dy++)
                     {
@@ -103,74 +116,114 @@ namespace ZeroDepCursorCompanion
             dc.Pop();
             dc.Pop();
 
-            // Hearts (positions are relative to character centre / feet).
-            foreach (Heart p in Hearts)
+            if (ShowDragHint)
+                dc.DrawRoundedRectangle(null, DragPen,
+                    new Rect(cx - s * 0.62, feetY - s - 8, s * 1.24, s + 16), 10, 10);
+
+            // Vector particles, all constrained to the 260x260 window.
+            foreach (Particle p in Particles)
             {
                 double a = Math.Max(0, Math.Min(1, p.Life / p.MaxLife));
-                Brush b = new SolidColorBrush(Color.FromArgb((byte)(220 * a), 244, 114, 182));
-                dc.PushTransform(new TranslateTransform(cx + p.X, feetY - s * 0.72 + p.Y));
-                dc.PushTransform(new RotateTransform(p.Rot));
-                dc.PushTransform(new ScaleTransform(p.Size, p.Size));
-                dc.DrawGeometry(b, null, HeartGeo);
-                dc.Pop(); dc.Pop(); dc.Pop();
+                double px = cx + p.X, py = feetY + p.Y;
+                if (p.Kind == 0)
+                {
+                    SolidColorBrush b = new SolidColorBrush(Color.FromArgb((byte)(220 * a), 244, 114, 182));
+                    b.Freeze();
+                    dc.PushTransform(new TranslateTransform(px, py));
+                    dc.PushTransform(new RotateTransform(p.Rot));
+                    dc.PushTransform(new ScaleTransform(p.Size, p.Size));
+                    dc.DrawGeometry(b, null, HeartGeo);
+                    dc.Pop(); dc.Pop(); dc.Pop();
+                }
+                else if (p.Kind == 2)
+                {
+                    SolidColorBrush b = new SolidColorBrush(Color.FromArgb((byte)(235 * a), 250, 204, 21));
+                    b.Freeze();
+                    dc.PushTransform(new TranslateTransform(px, py));
+                    dc.DrawGeometry(b, null, BoltGeo);
+                    dc.Pop();
+                }
+                else
+                {
+                    SolidColorBrush b = new SolidColorBrush(Color.FromArgb((byte)(190 * a), 148, 163, 184));
+                    b.Freeze();
+                    FormattedText ft = new FormattedText("Zzz",
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        FlowDirection.LeftToRight, UiTypeface, 13, b, PixelsPerDip);
+                    dc.DrawText(ft, new Point(px, py));
+                }
+            }
+
+            if (!string.IsNullOrEmpty(Bubble))
+            {
+                FormattedText ft = new FormattedText(Bubble,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    FlowDirection.LeftToRight, UiTypeface, 13, BubbleFg, PixelsPerDip);
+                double bw = ft.Width + 18, bh = ft.Height + 10;
+                double bx = Math.Max(4, Math.Min(w - bw - 4, cx - bw / 2));
+                double by = Math.Max(4, feetY - s - bh - 14);
+                dc.DrawRoundedRectangle(BubbleBg, null, new Rect(bx, by, bw, bh), 9, 9);
+                dc.DrawText(ft, new Point(bx + 9, by + 5));
             }
 
             if (!string.IsNullOrEmpty(FpsText))
             {
-                double pixelsPerDip = PixelsPerDip; // cached after Loaded
                 FormattedText ft = new FormattedText(FpsText,
                     System.Globalization.CultureInfo.InvariantCulture,
-                    FlowDirection.LeftToRight,
-                    new Typeface("Segoe UI"), 12,
-                    new SolidColorBrush(Color.FromArgb(230, 255, 255, 255)),
-                    pixelsPerDip);
-                dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(140, 0, 0, 0)), null,
-                    new Rect(4, 4, ft.Width + 10, ft.Height + 6));
-                dc.DrawText(ft, new Point(9, 7));
+                    FlowDirection.LeftToRight, UiTypeface, 12, FpsFg, PixelsPerDip);
+                double bw = ft.Width + 12, bh = ft.Height + 6;
+                double bx = (w - bw) / 2, by = h - bh - 6; // bottom centre
+                dc.DrawRoundedRectangle(FpsBg, null, new Rect(bx, by, bw, bh), 6, 6);
+                dc.DrawText(ft, new Point(bx + 6, by + 3));
             }
         }
     }
 
     internal sealed class MainWindow : Window
     {
-        private const int GWL_EXSTYLE = -20;
-        private const int WS_EX_TRANSPARENT = 0x20;
-        private const int WS_EX_TOOLWINDOW = 0x80;
-        private const int WS_EX_NOACTIVATE = 0x08000000;
-        private const int VK_LBUTTON = 0x01;
-        private const uint OCR_NORMAL = 32512;
-        private const uint SPI_SETCURSORS = 0x0057;
-        private const uint SPIF_SENDCHANGE = 0x02;
+        private const int HotkeyId = 1;
 
         private readonly Stage stage = new Stage();
+        private readonly PhysicsEngine physics = new PhysicsEngine();
+        private readonly Settings settings = Settings.Load();
         private readonly Dictionary<string, BitmapSource[]> anims = new Dictionary<string, BitmapSource[]>();
         private readonly Dictionary<BitmapSource, BitmapSource> outlines = new Dictionary<BitmapSource, BitmapSource>();
         private readonly Stopwatch clock = Stopwatch.StartNew();
-        private readonly Random rng = new Random();
         private Forms.NotifyIcon tray;
+        private IntPtr hwnd;
+        private HwndSource hwndSource;
+        private bool hotkeyRegistered;
 
         private double lastT;
-        private Vector pos;        // feet position, DIP
-        private Vector vel;
-        private Vector lastCursor;
-        private bool haveCursor;
-        private double cursorStillTime;
-        private double sideSign = 1; // +1 character right of cursor, -1 left
-        private double tilt, tiltVel;
-        private bool mirror;
+        private TimeSpan lastRenderTime = TimeSpan.MinValue;
+        private double lastGateT;
+        private double dpiScaleX = 1, dpiScaleY = 1; // cached TransformToDevice
         private bool paused;
         private bool showFps;
         private double fpsEma = 60, fpsUiTimer;
-        private double animTime;
-        private string state = "idle"; // idle run wave scratch walk click
-        private double theaterTimer;   // time left in current theater act
-        private double theaterPause;   // pause between acts
-        private double walkPhase;
-        private double jumpT = -1;     // <0 not jumping
-        private double squashT = -1;
         private bool prevLButton;
         private bool cursorHosted;
         private double charSize = 110;
+
+        // Alt-drag state
+        private bool dragArmed;   // WS_EX_TRANSPARENT temporarily removed
+        private bool dragging;
+        private Vector grabOffset;
+        private readonly List<Vector> dragSamples = new List<Vector>();
+        private readonly List<double> dragSampleTimes = new List<double>();
+
+        // Perch / power polling timers
+        private double perchTimer, powerTimer;
+        private bool wasOnAc = true;
+
+        // Pomodoro
+        private double pomodoroLeft = -1;
+        private CompanionMode modeBeforePomodoro = CompanionMode.Follow;
+
+        // Tray check-state items
+        private Forms.ToolStripMenuItem modeFollowItem, modePinnedItem, modePerchItem;
+        private Forms.ToolStripMenuItem capAutoItem, cap120Item, cap60Item;
+        private Forms.ToolStripMenuItem pomo25Item, pomo45Item;
 
         public MainWindow()
         {
@@ -183,31 +236,100 @@ namespace ZeroDepCursorCompanion
             ShowActivated = false;
             Focusable = false;
             ResizeMode = ResizeMode.NoResize;
+            Width = Stage.WindowSize;   // fixed compact window, never fullscreen
+            Height = Stage.WindowSize;
             Content = stage;
-            RenderOptions.SetBitmapScalingMode(stage, BitmapScalingMode.HighQuality);
-            ApplySize();
+            RenderOptions.SetBitmapScalingMode(stage, BitmapScalingMode.Linear);
             LoadAnims();
-            pos = new Vector(SystemParameters.PrimaryScreenWidth / 2, SystemParameters.PrimaryScreenHeight / 2);
+
+            Rect wa = SystemParameters.WorkArea;
+            physics.Mode = settings.Mode;
+            physics.PinPos = new Vector(
+                wa.Left + settings.PinNormX * wa.Width,
+                wa.Top + settings.PinNormY * wa.Height);
+            physics.Pos = physics.Mode == CompanionMode.Follow
+                ? new Vector(wa.Left + wa.Width / 2, wa.Top + wa.Height / 2)
+                : physics.PinPos;
+            stage.CharSize = charSize;
+            stage.Particles = physics.Particles;
+
             SourceInitialized += OnSourceInitialized;
-            Loaded += delegate { stage.PixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip; BuildTray(); CompositionTarget.Rendering += OnFrame; };
-            Closed += delegate { RestoreCursor(); if (tray != null) { tray.Visible = false; tray.Dispose(); } };
+            Loaded += delegate
+            {
+                CacheDpi();
+                BuildTray();
+                CompositionTarget.Rendering += OnFrame;
+            };
+            DpiChanged += delegate { CacheDpi(); };
+            MouseLeftButtonDown += OnDragMouseDown;
+            MouseMove += OnDragMouseMove;
+            MouseLeftButtonUp += OnDragMouseUp;
+            Closed += OnClosed;
         }
 
-        private void ApplySize()
+        private void CacheDpi()
         {
-            // >=30% transparent padding on every side of the character.
-            Width = charSize * 1.7;
-            Height = charSize * 1.7;
-            stage.CharSize = charSize;
+            // Read DPI only after Loaded (and on DpiChanged), then cache it.
+            DpiScale dpi = VisualTreeHelper.GetDpi(this);
+            stage.PixelsPerDip = dpi.PixelsPerDip;
+            PresentationSource src = PresentationSource.FromVisual(this);
+            if (src != null && src.CompositionTarget != null)
+            {
+                Matrix m = src.CompositionTarget.TransformToDevice;
+                dpiScaleX = m.M11;
+                dpiScaleY = m.M22;
+            }
         }
 
         private void OnSourceInitialized(object sender, EventArgs e)
         {
-            IntPtr hwnd = new WindowInteropHelper(this).Handle;
-            int ex = Native.GetWindowLong(hwnd, GWL_EXSTYLE);
-            Native.SetWindowLong(hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+            hwnd = new WindowInteropHelper(this).Handle;
+            int ex = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
+            Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE,
+                ex | Native.WS_EX_TRANSPARENT | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE);
+            hwndSource = HwndSource.FromHwnd(hwnd);
+            if (hwndSource != null) hwndSource.AddHook(WndProc);
+            hotkeyRegistered = Native.RegisterHotKey(hwnd, HotkeyId,
+                Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, Native.VK_P);
         }
 
+        private IntPtr WndProc(IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == Native.WM_HOTKEY && wParam.ToInt32() == HotkeyId)
+            {
+                ToggleFollowPin();
+                handled = true;
+            }
+            return IntPtr.Zero;
+        }
+
+        private void OnClosed(object sender, EventArgs e)
+        {
+            if (hotkeyRegistered && hwnd != IntPtr.Zero)
+                Native.UnregisterHotKey(hwnd, HotkeyId);
+            if (hwndSource != null) hwndSource.RemoveHook(WndProc);
+            RestoreCursor();
+            PersistSettings();
+            if (tray != null) { tray.Visible = false; tray.Dispose(); }
+        }
+
+        private void PersistSettings()
+        {
+            Rect wa = SystemParameters.WorkArea;
+            settings.Mode = physics.Mode;
+            settings.PinNormX = Clamp01((physics.PinPos.X - wa.Left) / wa.Width);
+            settings.PinNormY = Clamp01((physics.PinPos.Y - wa.Top) / wa.Height);
+            settings.Save();
+        }
+
+        private static double Clamp01(double v)
+        {
+            if (v < 0) return 0;
+            if (v > 1) return 1;
+            return v;
+        }
+
+        // ---------- assets ----------
         private BitmapSource LoadPng(string name)
         {
             Assembly asm = Assembly.GetExecutingAssembly();
@@ -274,6 +396,26 @@ namespace ZeroDepCursorCompanion
 
             Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip();
 
+            Forms.ToolStripMenuItem modeMenu = new Forms.ToolStripMenuItem("常驻模式");
+            modeFollowItem = AddModeItem(modeMenu, "跟随鼠标", CompanionMode.Follow);
+            modePinnedItem = AddModeItem(modeMenu, "固定位置", CompanionMode.Pinned);
+            modePerchItem = AddModeItem(modeMenu, "窗口停靠", CompanionMode.Perch);
+            menu.Items.Add(modeMenu);
+
+            Forms.ToolStripMenuItem capMenu = new Forms.ToolStripMenuItem("帧率档位");
+            capAutoItem = AddCapItem(capMenu, "自动", 0);
+            cap120Item = AddCapItem(capMenu, "锁 120 FPS", 120);
+            cap60Item = AddCapItem(capMenu, "锁 60 FPS", 60);
+            menu.Items.Add(capMenu);
+
+            Forms.ToolStripMenuItem pomoMenu = new Forms.ToolStripMenuItem("专注计时");
+            pomo25Item = AddPomodoroItem(pomoMenu, "25 分钟", 25 * 60);
+            pomo45Item = AddPomodoroItem(pomoMenu, "45 分钟", 45 * 60);
+            Forms.ToolStripMenuItem pomoCancel = new Forms.ToolStripMenuItem("取消");
+            pomoCancel.Click += delegate { CancelPomodoro(); };
+            pomoMenu.DropDownItems.Add(pomoCancel);
+            menu.Items.Add(pomoMenu);
+
             Forms.ToolStripMenuItem pause = new Forms.ToolStripMenuItem("暂停 / 恢复");
             pause.Click += delegate { paused = !paused; pause.Checked = paused; };
             menu.Items.Add(pause);
@@ -285,7 +427,7 @@ namespace ZeroDepCursorCompanion
             menu.Items.Add(sizeMenu);
 
             Forms.ToolStripMenuItem outline = new Forms.ToolStripMenuItem("深色壁纸 1px 微轮廓");
-            outline.Checked = false; // default off
+            outline.Checked = false;
             outline.Click += delegate { outline.Checked = !outline.Checked; stage.ShowOutline = outline.Checked; };
             menu.Items.Add(outline);
 
@@ -313,6 +455,36 @@ namespace ZeroDepCursorCompanion
 
             tray.ContextMenuStrip = menu;
             tray.Visible = true;
+            RefreshTrayChecks();
+        }
+
+        private Forms.ToolStripMenuItem AddModeItem(Forms.ToolStripMenuItem parent, string label, CompanionMode mode)
+        {
+            Forms.ToolStripMenuItem item = new Forms.ToolStripMenuItem(label);
+            item.Click += delegate { SetMode(mode); };
+            parent.DropDownItems.Add(item);
+            return item;
+        }
+
+        private Forms.ToolStripMenuItem AddCapItem(Forms.ToolStripMenuItem parent, string label, int cap)
+        {
+            Forms.ToolStripMenuItem item = new Forms.ToolStripMenuItem(label);
+            item.Click += delegate
+            {
+                settings.FpsCap = cap;
+                PersistSettings();
+                RefreshTrayChecks();
+            };
+            parent.DropDownItems.Add(item);
+            return item;
+        }
+
+        private Forms.ToolStripMenuItem AddPomodoroItem(Forms.ToolStripMenuItem parent, string label, double seconds)
+        {
+            Forms.ToolStripMenuItem item = new Forms.ToolStripMenuItem(label);
+            item.Click += delegate { StartPomodoro(seconds); };
+            parent.DropDownItems.Add(item);
+            return item;
         }
 
         private void AddSizeItem(Forms.ToolStripMenuItem parent, string label, double size)
@@ -322,7 +494,7 @@ namespace ZeroDepCursorCompanion
             item.Click += delegate
             {
                 charSize = size;
-                ApplySize();
+                stage.CharSize = charSize;
                 foreach (Forms.ToolStripItem it in parent.DropDownItems)
                 {
                     Forms.ToolStripMenuItem mi = it as Forms.ToolStripMenuItem;
@@ -330,6 +502,33 @@ namespace ZeroDepCursorCompanion
                 }
             };
             parent.DropDownItems.Add(item);
+        }
+
+        private void RefreshTrayChecks()
+        {
+            if (modeFollowItem == null) return;
+            modeFollowItem.Checked = physics.Mode == CompanionMode.Follow;
+            modePinnedItem.Checked = physics.Mode == CompanionMode.Pinned;
+            modePerchItem.Checked = physics.Mode == CompanionMode.Perch;
+            capAutoItem.Checked = settings.FpsCap == 0;
+            cap120Item.Checked = settings.FpsCap == 120;
+            cap60Item.Checked = settings.FpsCap == 60;
+            pomo25Item.Checked = pomodoroLeft > 20 * 60;
+            pomo45Item.Checked = pomodoroLeft > 40 * 60;
+        }
+
+        private void SetMode(CompanionMode mode)
+        {
+            if (mode == CompanionMode.Pinned) physics.PinPos = physics.Pos;
+            physics.Mode = mode;
+            PersistSettings();
+            RefreshTrayChecks();
+        }
+
+        private void ToggleFollowPin()
+        {
+            if (physics.Mode == CompanionMode.Follow) SetMode(CompanionMode.Pinned);
+            else SetMode(CompanionMode.Follow);
         }
 
         private bool IsAutostart()
@@ -345,6 +544,29 @@ namespace ZeroDepCursorCompanion
                 if (on) k.SetValue("ZeroDepCursorCompanion", "\"" + Assembly.GetExecutingAssembly().Location + "\"");
                 else k.DeleteValue("ZeroDepCursorCompanion", false);
             }
+        }
+
+        // ---------- pomodoro ----------
+        private void StartPomodoro(double seconds)
+        {
+            if (pomodoroLeft < 0 && !physics.IsCelebrating)
+                modeBeforePomodoro = physics.Mode;
+            pomodoroLeft = seconds;
+            physics.EndCelebration();
+            physics.PinPos = physics.Pos;
+            physics.Mode = CompanionMode.Pinned; // quiet company while focusing
+            RefreshTrayChecks();
+        }
+
+        private void CancelPomodoro()
+        {
+            pomodoroLeft = -1;
+            if (physics.IsCelebrating)
+            {
+                physics.EndCelebration();
+                SetMode(modeBeforePomodoro);
+            }
+            RefreshTrayChecks();
         }
 
         // ---------- cursor hosting ----------
@@ -363,7 +585,7 @@ namespace ZeroDepCursorCompanion
                 IntPtr copy = Native.CopyCursor(cur); // system takes ownership of what we pass
                 Native.DestroyCursor(cur);
                 if (copy == IntPtr.Zero) return false;
-                cursorHosted = Native.SetSystemCursor(copy, OCR_NORMAL);
+                cursorHosted = Native.SetSystemCursor(copy, Native.OCR_NORMAL);
                 return cursorHosted;
             }
             catch { return false; }
@@ -372,23 +594,149 @@ namespace ZeroDepCursorCompanion
         private void RestoreCursor()
         {
             if (!cursorHosted) return;
-            Native.SystemParametersInfo(SPI_SETCURSORS, 0, IntPtr.Zero, SPIF_SENDCHANGE);
+            Native.SystemParametersInfo(Native.SPI_SETCURSORS, 0, IntPtr.Zero, Native.SPIF_SENDCHANGE);
             cursorHosted = false;
         }
 
+        // ---------- Alt drag ----------
+        private void SetClickThrough(bool through)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            int ex = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
+            int next = through
+                ? ex | Native.WS_EX_TRANSPARENT
+                : ex & ~Native.WS_EX_TRANSPARENT;
+            if (next != ex) Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE, next);
+        }
+
+        private bool CursorOverCharacter(Vector cursor)
+        {
+            return Math.Abs(cursor.X - physics.Pos.X) < charSize * 0.62
+                && cursor.Y < physics.Pos.Y + 10
+                && cursor.Y > physics.Pos.Y - charSize * 1.2;
+        }
+
+        private void OnDragMouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        {
+            if (!dragArmed || dragging) return;
+            Vector cursor = CursorDipVector();
+            dragging = true;
+            grabOffset = physics.Pos - cursor;
+            dragSamples.Clear();
+            dragSampleTimes.Clear();
+            CaptureMouse();
+            e.Handled = true;
+        }
+
+        private void OnDragMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+        {
+            if (!dragging) return;
+            Vector cursor = CursorDipVector();
+            physics.Pos = cursor + grabOffset;
+            dragSamples.Add(cursor);
+            dragSampleTimes.Add(clock.Elapsed.TotalSeconds);
+            while (dragSamples.Count > 4)
+            {
+                dragSamples.RemoveAt(0);
+                dragSampleTimes.RemoveAt(0);
+            }
+        }
+
+        private void OnDragMouseUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        {
+            if (!dragging) return;
+            EndDrag();
+            e.Handled = true;
+        }
+
+        private void EndDrag()
+        {
+            dragging = false;
+            ReleaseMouseCapture();
+            Vector velocity = new Vector(0, 0);
+            int n = dragSamples.Count;
+            if (n >= 2)
+            {
+                double span = dragSampleTimes[n - 1] - dragSampleTimes[0];
+                if (span > 0.001)
+                    velocity = (dragSamples[n - 1] - dragSamples[0]) / span;
+            }
+            if (velocity.Length > 450)
+            {
+                physics.StartFling(velocity);
+            }
+            else
+            {
+                physics.DropAt(physics.Pos); // gentle drop: pin where placed
+                PersistSettings();
+                RefreshTrayChecks();
+            }
+            SetClickThrough(true);
+            dragArmed = false;
+            stage.ShowDragHint = false;
+        }
+
+        // ---------- perch / power polling ----------
+        private void PollPerch(Vector cursor)
+        {
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero || fg == hwnd) { physics.HasPerchTarget = false; return; }
+            if (Native.IsIconic(fg) || !Native.IsWindowVisible(fg)) { physics.HasPerchTarget = false; return; }
+            int cloaked;
+            if (Native.DwmGetWindowAttribute(fg, Native.DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0)
+            {
+                physics.HasPerchTarget = false;
+                return;
+            }
+            StringBuilder cls = new StringBuilder(64);
+            Native.GetClassName(fg, cls, cls.Capacity);
+            string name = cls.ToString();
+            if (name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd")
+            {
+                physics.HasPerchTarget = false;
+                return;
+            }
+            Native.RECT r;
+            if (Native.DwmGetWindowAttribute(fg, Native.DWMWA_EXTENDED_FRAME_BOUNDS, out r,
+                    System.Runtime.InteropServices.Marshal.SizeOf(typeof(Native.RECT))) != 0)
+            {
+                if (!Native.GetWindowRect(fg, out r)) { physics.HasPerchTarget = false; return; }
+            }
+            // Fullscreen windows (game / video) are left alone.
+            double screenW = SystemParameters.PrimaryScreenWidth * dpiScaleX;
+            double screenH = SystemParameters.PrimaryScreenHeight * dpiScaleY;
+            double area = (double)(r.Right - r.Left) * (r.Bottom - r.Top);
+            if (screenW > 0 && screenH > 0 && area >= 0.98 * screenW * screenH)
+            {
+                physics.HasPerchTarget = false;
+                return;
+            }
+            Rect windowDip = new Rect(
+                r.Left / dpiScaleX, r.Top / dpiScaleY,
+                (r.Right - r.Left) / dpiScaleX, (r.Bottom - r.Top) / dpiScaleY);
+            physics.PerchTarget = PhysicsEngine.ComputePerchTarget(
+                windowDip, SystemParameters.WorkArea, cursor.X, charSize);
+            physics.HasPerchTarget = true;
+        }
+
+        private void PollPower()
+        {
+            Native.SYSTEM_POWER_STATUS st;
+            if (!Native.GetSystemPowerStatus(out st)) return;
+            bool onAc = st.ACLineStatus == 1;
+            if (onAc && !wasOnAc) physics.SpawnBolt(charSize); // plugged in
+            wasOnAc = onAc;
+            physics.Lazy = !onAc && st.BatteryLifePercent != 255 && st.BatteryLifePercent < 20;
+        }
+
         // ---------- main loop ----------
-        private Point CursorDip()
+        private Vector CursorDipVector()
         {
             Native.POINT p;
             Native.GetCursorPos(out p);
-            Point pt = new Point(p.X, p.Y);
-            PresentationSource src = PresentationSource.FromVisual(this);
-            if (src != null && src.CompositionTarget != null)
-                pt = src.CompositionTarget.TransformFromDevice.Transform(pt);
-            return pt;
+            return new Vector(p.X / dpiScaleX, p.Y / dpiScaleY);
         }
 
-        private TimeSpan lastRenderTime = TimeSpan.MinValue;
         private void OnFrame(object sender, EventArgs e)
         {
             RenderingEventArgs re = e as RenderingEventArgs;
@@ -398,184 +746,142 @@ namespace ZeroDepCursorCompanion
                 lastRenderTime = re.RenderingTime;
             }
             double now = clock.Elapsed.TotalSeconds;
+            // Frame-rate cap gate (Stopwatch interval), for 165-240Hz panels.
+            if (settings.FpsCap > 0 && now - lastGateT < 1.0 / settings.FpsCap - 0.0005)
+                return;
             double dt = now - lastT;
             lastT = now;
+            lastGateT = now;
             if (dt <= 0) return;
-            if (dt > 0.05) dt = 0.05; // tab-out / hitch guard; physics substeps below
+            if (dt > 0.05) dt = 0.05;
             fpsEma = fpsEma * 0.92 + (1.0 / Math.Max(dt, 0.0001)) * 0.08;
             if (paused) return;
-            animTime += dt;
 
-            Point cur = CursorDip();
-            Vector cursor = new Vector(cur.X, cur.Y);
-            double cursorSpeed = haveCursor ? (cursor - lastCursor).Length / dt : 0;
-            if (haveCursor && (cursor - lastCursor).Length > 1.5) cursorStillTime = 0;
-            else cursorStillTime += dt;
-            lastCursor = cursor; haveCursor = true;
-
-            // Edge-aware side switching with hysteresis.
-            double margin = charSize * 1.1;
-            double scrL = SystemParameters.VirtualScreenLeft;
-            double scrR = scrL + SystemParameters.VirtualScreenWidth;
-            if (cursor.X > scrR - margin) sideSign = -1;
-            else if (cursor.X < scrL + margin) sideSign = 1;
-
-            Vector target = cursor + new Vector(sideSign * (charSize * 0.55 + 18), charSize * 0.55);
-            bool theater = cursorStillTime > 2.5 && (target - pos).Length < 26;
-            if (theater && state == "walk")
-            {
-                walkPhase += dt;
-                target.X += Math.Sin(walkPhase * 1.6) * 34;
-            }
-
-            // Second-order spring-damper follow (substepped, refresh-rate independent).
-            double k = 95.0, c = 2 * 0.72 * Math.Sqrt(k);
-            int steps = Math.Max(1, (int)Math.Ceiling(dt / (1.0 / 240.0)));
-            double h = dt / steps;
-            for (int i = 0; i < steps; i++)
-            {
-                Vector acc = (target - pos) * k - vel * c;
-                vel += acc * h;
-                pos += vel * h;
-            }
-
-            // Facing: art faces left; mirror when moving right.
-            if (vel.X > 40) mirror = true;
-            else if (vel.X < -40) mirror = false;
-
-            // Tilt from horizontal velocity, spring back to upright.
-            double tiltTarget = Math.Max(-10, Math.Min(10, vel.X * 0.016));
-            double tk = 140, tc = 2 * 0.55 * Math.Sqrt(tk);
-            tiltVel += ((tiltTarget - tilt) * tk - tiltVel * tc) * dt;
-            tilt += tiltVel * dt;
-
-            // Click: parabolic hop + hearts.
-            bool lb = (Native.GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-            if (lb && !prevLButton && jumpT < 0)
-            {
-                jumpT = 0;
-                for (int i = 0; i < 10; i++)
-                {
-                    stage.Hearts.Add(new Heart
-                    {
-                        X = (rng.NextDouble() - 0.5) * charSize * 0.7,
-                        Y = (rng.NextDouble() - 0.5) * 14,
-                        Vx = (rng.NextDouble() - 0.5) * 46,
-                        Vy = -(34 + rng.NextDouble() * 46),
-                        Life = 0.9 + rng.NextDouble() * 0.5,
-                        MaxLife = 1.2,
-                        Size = 0.55 + rng.NextDouble() * 0.7,
-                        Rot = (rng.NextDouble() - 0.5) * 40,
-                        RotV = (rng.NextDouble() - 0.5) * 70
-                    });
-                }
-            }
+            Vector cursor = CursorDipVector();
+            bool lb = (Native.GetAsyncKeyState(Native.VK_LBUTTON) & 0x8000) != 0;
+            bool clickEdge = lb && !prevLButton;
             prevLButton = lb;
+            bool alt = (Native.GetAsyncKeyState(Native.VK_MENU) & 0x8000) != 0;
 
-            double jumpPx = 0, scaleX = 1, scaleY = 1;
-            if (jumpT >= 0)
+            // Alt-drag arming: only while Alt is held over the character.
+            if (!dragging)
             {
-                jumpT += dt;
-                double t = jumpT / 0.45;
-                if (t >= 1) { jumpT = -1; squashT = 0; }
-                else jumpPx = 4 * 26 * t * (1 - t); // parabola, peak 26px
-            }
-            if (squashT >= 0)
-            {
-                squashT += dt;
-                double t = squashT / 0.22;
-                if (t >= 1) squashT = -1;
-                else
+                bool arm = alt && CursorOverCharacter(cursor);
+                if (arm != dragArmed)
                 {
-                    double sq = Math.Sin(t * Math.PI) * 0.09 * (1 - t);
-                    scaleY = 1 - sq; scaleX = 1 + sq * 0.8;
+                    dragArmed = arm;
+                    SetClickThrough(!arm);
+                    stage.ShowDragHint = arm;
+                }
+            }
+            else if (!alt)
+            {
+                EndDrag(); // releasing Alt ends the drag immediately
+            }
+
+            // Click interactions (not while Alt-dragging).
+            if (clickEdge && !dragArmed && !dragging && CursorOverCharacter(cursor))
+            {
+                if (physics.IsCelebrating)
+                {
+                    physics.EndCelebration();
+                    SetMode(modeBeforePomodoro);
+                }
+                else if (physics.Mode != CompanionMode.Follow)
+                {
+                    physics.RegisterPoke(now, SystemParameters.WorkArea);
                 }
             }
 
-            // Hearts physics (dt-driven, smooth at any refresh rate).
-            for (int i = stage.Hearts.Count - 1; i >= 0; i--)
+            // Pomodoro countdown.
+            if (pomodoroLeft > 0)
             {
-                Heart p = stage.Hearts[i];
-                p.Life -= dt;
-                if (p.Life <= 0) { stage.Hearts.RemoveAt(i); continue; }
-                p.Vy -= 26 * dt; // gentle float up, decelerating
-                p.X += p.Vx * dt + Math.Sin((animTime + i) * 6) * 9 * dt;
-                p.Y += p.Vy * dt;
-                p.Rot += p.RotV * dt;
+                pomodoroLeft -= dt;
+                if (pomodoroLeft <= 0)
+                {
+                    pomodoroLeft = -1;
+                    physics.StartCelebration();
+                    RefreshTrayChecks();
+                }
             }
 
-            UpdateState(dt, cursorSpeed, (target - pos).Length, theater);
-
-            // Breathing while calm; slight bob while running.
-            if (state == "idle" || state == "wave" || state == "scratch")
+            // Throttled polling: perch 100 ms, power 30 s. Never per-frame.
+            perchTimer -= dt;
+            if (physics.Mode == CompanionMode.Perch && perchTimer <= 0)
             {
-                double br = 1 + 0.02 * Math.Sin(animTime * Math.PI * 2 / 2.4);
-                scaleY *= br; scaleX *= 1 - (br - 1) * 0.6;
+                perchTimer = 0.1;
+                PollPerch(cursor);
             }
-            else if (state == "run" || state == "walk")
+            powerTimer -= dt;
+            if (powerTimer <= 0)
             {
-                jumpPx += Math.Abs(Math.Sin(animTime * 11)) * 2.5;
+                powerTimer = 30;
+                PollPower();
+            }
+
+            CompanionMode modeBefore = physics.Mode;
+            Rect virtualScreen = new Rect(
+                SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
+                SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
+            physics.Step(dt, cursor, clickEdge, dragging, charSize,
+                SystemParameters.WorkArea, virtualScreen);
+            if (physics.Mode != modeBefore)
+            {
+                // Fling settled into Pinned, etc.: persist the new state.
+                PersistSettings();
+                RefreshTrayChecks();
             }
 
             stage.Frame = CurrentFrame();
             stage.Outline = stage.ShowOutline ? OutlineOf(stage.Frame) : null;
-            stage.Mirror = mirror;
-            stage.TiltDeg = tilt;
-            stage.ScaleX = scaleX; stage.ScaleY = scaleY;
-            stage.JumpPx = jumpPx;
+            stage.Mirror = physics.Mirror;
+            stage.TiltDeg = physics.TiltDeg;
+            stage.ScaleX = physics.ScaleX;
+            stage.ScaleY = physics.ScaleY;
+            stage.JumpPx = physics.JumpPx;
+            stage.Bubble = physics.Bubble;
 
+            // FPS text rebuilt at most every 0.3 s (no per-frame allocation).
             fpsUiTimer += dt;
-            if (showFps && fpsUiTimer > 0.25)
+            if (showFps && fpsUiTimer >= 0.3)
             {
                 fpsUiTimer = 0;
                 stage.FpsText = ((int)Math.Round(fpsEma)) + " FPS";
             }
 
-            // Anchor: feet at window centre-x, 80% height; padding prevents clipping.
-            Left = pos.X - Width / 2;
-            Top = pos.Y - Height * 0.80;
+            MoveWindowToCharacter();
             stage.InvalidateVisual();
         }
 
-        private void UpdateState(double dt, double cursorSpeed, double dist, bool theater)
+        private void MoveWindowToCharacter()
         {
-            if (jumpT >= 0) { state = "click"; return; }
-            if (!theater)
+            // Hardware move: logical centre -> physical pixels via cached DPI,
+            // then SetWindowPos. No Canvas offset, no fullscreen alpha surface.
+            double leftDip = physics.Pos.X - Stage.WindowSize / 2;
+            double topDip = physics.Pos.Y - Stage.WindowSize * 0.80;
+            int px = (int)Math.Round(leftDip * dpiScaleX);
+            int py = (int)Math.Round(topDip * dpiScaleY);
+            if (hwnd != IntPtr.Zero)
             {
-                theaterTimer = 0; theaterPause = 0;
-                state = (dist > 20 || cursorSpeed > 60) ? "run" : "idle";
-                return;
+                Native.SetWindowPos(hwnd, IntPtr.Zero, px, py, 0, 0,
+                    Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
             }
-            // Idle theater: random acts with pauses between.
-            if (theaterTimer > 0)
-            {
-                theaterTimer -= dt;
-                if (theaterTimer <= 0) { state = "idle"; theaterPause = 1.5 + rng.NextDouble() * 1.5; }
-                return;
-            }
-            if (theaterPause > 0) { theaterPause -= dt; state = "idle"; return; }
-            string[] acts = { "idle", "walk", "wave", "scratch" };
-            state = acts[rng.Next(acts.Length)];
-            walkPhase = 0;
-            theaterTimer = state == "walk" ? 3.2 : 2.2;
         }
 
         private BitmapSource CurrentFrame()
         {
+            string state = physics.Anim;
+            double animTime = physics.AnimTime;
+            double speed = physics.Lazy ? 0.55 : 1.0;
             if (state == "click")
-            {
-                double t = jumpT < 0 ? 1 : jumpT / 0.45;
-                int idx = t < 0.25 ? 0 : (t < 0.75 ? 1 : 2);
-                return anims["click"][idx];
-            }
+                return anims["click"][(int)(animTime * 8) % 3];
             if (state == "run" || state == "walk")
             {
-                double fps = state == "walk" ? 6 : Math.Min(14, 7 + vel.Length / 90.0);
-                return anims["run"][(int)(animTime * fps) % 4];
+                double fps = state == "walk" ? 6 : Math.Min(14, 7 + physics.Vel.Length / 90.0);
+                return anims["run"][(int)(animTime * fps * speed) % 4];
             }
-            if (state == "wave") return anims["wave"][(int)(animTime * 6) % 4];
-            if (state == "scratch") return anims["scratch"][(int)(animTime * 5) % 4];
-            // idle: mostly open eyes, brief blink every ~3s
+            if (state == "wave") return anims["wave"][(int)(animTime * 6 * speed) % 4];
+            if (state == "scratch") return anims["scratch"][(int)(animTime * 5 * speed) % 4];
             double cyc = animTime % 3.0;
             if (cyc > 2.75 && cyc < 2.9) return anims["idle"][1];
             return anims["idle"][0];
@@ -588,7 +894,7 @@ namespace ZeroDepCursorCompanion
         {
             // SPI_SETCURSORS reloads system cursors; SetSystemCursor handles are
             // owned/destroyed by the system on success, so no DestroyCursor here.
-            Native.SystemParametersInfo(0x0057, 0, IntPtr.Zero, 0x01);
+            Native.SystemParametersInfo(Native.SPI_SETCURSORS, 0, IntPtr.Zero, 0x01);
         }
 
         private static Mutex singleInstance;
@@ -598,12 +904,12 @@ namespace ZeroDepCursorCompanion
         {
             bool createdNew;
             singleInstance = new Mutex(true, @"Local\ZeroDepCursorCompanion.SingleInstance", out createdNew);
-            if (!createdNew) return; // already running: do not spawn a second instance
+            if (!createdNew) return;
             try
             {
                 AppDomain.CurrentDomain.ProcessExit += delegate { RestoreSystemCursors(); };
                 AppDomain.CurrentDomain.UnhandledException += delegate { RestoreSystemCursors(); };
-                Microsoft.Win32.SystemEvents.SessionEnding += delegate { RestoreSystemCursors(); };
+                SystemEvents.SessionEnding += delegate { RestoreSystemCursors(); };
                 Application app = new Application();
                 app.ShutdownMode = ShutdownMode.OnMainWindowClose;
                 app.Run(new MainWindow());
